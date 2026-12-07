@@ -1,5 +1,5 @@
 use color_eyre::eyre::Context;
-use cosmic_greeter_daemon::{UserData, UserFilter};
+use cosmic_greeter_daemon::{UserData, UserFilter, UserSummary, lock_run_as_user};
 use std::error::Error;
 use std::ffi::CString;
 use std::future::pending;
@@ -64,6 +64,7 @@ enum GreeterError {
     ZBus(zbus::Error),
     Ron(String),
     RunAsUser(String),
+    Switch(String),
 }
 
 struct GreeterProxy;
@@ -72,6 +73,12 @@ struct GreeterProxy;
 impl GreeterProxy {
     async fn get_user_data(&mut self) -> Result<String, GreeterError> {
         let user_filter = UserFilter::new().await;
+
+        // run_as_user changes credentials for the entire process. Serialize it
+        // with every other caller so two requests cannot interleave. The libc
+        // passwd iterator also uses process-global state, so take the lock
+        // before iterating.
+        let _guard = lock_run_as_user().await;
 
         // The pwd::Passwd method is unsafe (but not labelled as such) due to using global state (libc pwent functions).
         // To prevent issues, this should only be called once in the entire process space at a time
@@ -94,6 +101,55 @@ impl GreeterProxy {
 
         //TODO: is ron the best choice for passing around background data?
         ron::to_string(&user_datas).map_err(|err| GreeterError::Ron(err.to_string()))
+    }
+
+    /// A lightweight user list for the lock screen account switcher.
+    async fn get_user_list(&mut self) -> Result<String, GreeterError> {
+        let user_filter = UserFilter::new().await;
+        let logged_in = cosmic_greeter_daemon::switch::logged_in_uids(
+            &std::env::var("COSMIC_GREETER_SEAT").unwrap_or_else(|_| "seat0".to_string()),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!("failed to query logind sessions: {err}");
+            Default::default()
+        });
+
+        let _guard = lock_run_as_user().await;
+
+        let users: Vec<_> = /* unsafe */ {
+            pwd::Passwd::iter()
+                .filter(|user| user_filter.filter(user))
+                .collect()
+        };
+
+        let mut summaries = Vec::with_capacity(users.len());
+        for user in users {
+            let mut user_data = UserData::from(user.clone());
+
+            // Only read the avatar for other users; never read arbitrary files
+            // in their home directory while running as root.
+            let _ = run_as_user(&user, || user_data.load_icon_only())
+                .map_err(|err| tracing::warn!("failed to load icon for {}: {err}", user.name));
+
+            summaries.push(UserSummary {
+                uid: user_data.uid,
+                name: user_data.name,
+                full_name: user_data.full_name,
+                icon_opt: user_data.icon_opt,
+                logged_in: logged_in.contains(&user_data.uid),
+            });
+        }
+
+        ron::to_string(&summaries).map_err(|err| GreeterError::Ron(err.to_string()))
+    }
+
+    /// Activate an existing session for `username`, or start a login greeter
+    /// for them on a new VT. The current session is never terminated.
+    async fn switch_user(&mut self, username: String) -> Result<(), GreeterError> {
+        cosmic_greeter_daemon::switch::switch_user(&username)
+            .await
+            .map_err(|err| GreeterError::Switch(err.to_string()))
     }
 }
 

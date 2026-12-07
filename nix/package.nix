@@ -1,108 +1,25 @@
 {
   lib,
-  stdenv,
-  fetchFromGitHub,
-  rustPlatform,
-  libcosmicAppHook,
-  cmake,
-  just,
-  cosmic-randr,
-  dav1d,
-  libinput,
-  linux-pam,
-  udev,
-  coreutils,
-  xkeyboard_config,
-  nixosTests,
-  orca,
-  withLogind ? true,
-  withUpower ? true,
-  withNetworkManager ? true,
+  cosmic-greeter,
 }:
 
-rustPlatform.buildRustPackage (finalAttrs: {
-  pname = "cosmic-greeter";
-  version = "1.6.0";
+# Reuse the nixpkgs cosmic-greeter recipe (dependencies, feature flags, PAM,
+# libcosmic wrapper, etc.) but build this fork. Keeping the same Cargo.lock
+# means `cargoHash` from nixpkgs remains valid.
+cosmic-greeter.overrideAttrs (old: {
+  pname = "cosmic-greeter-switch-user";
+  version = "1.11.0";
 
-  src = fetchFromGitHub {
-    owner = "pop-os";
-    repo = "cosmic-greeter";
-    tag = "epoch-${finalAttrs.version}";
-    hash = "sha256-hDVdl2+7NVLA+YxO2HToni57IEr0i4OGTsYDc3YGTuw=";
+  src = ../.;
+
+  # The upstream recipe derives this from the fetched git tag, which a local
+  # path source does not have.
+  env = (old.env or { }) // {
+    VERGEN_GIT_SHA = "switch-user";
   };
 
-  postPatch = ''
-    substituteInPlace src/greeter.rs --replace-fail '/usr/bin/env' '${lib.getExe' coreutils "env"}'
-    substituteInPlace src/greeter.rs --replace-fail '/usr/bin/orca' '${lib.getExe orca}'
-  '';
-
-  cargoHash = "sha256-vHR9go8/iVUT7oBV8h+mmBvhi2oSKNBKtV0uoDOr6go=";
-
-  buildNoDefaultFeatures = true;
-
-  buildFeatures =
-    lib.optionals withLogind [ "logind" ]
-    ++ lib.optionals withUpower [ "upower" ]
-    ++ lib.optionals withNetworkManager [ "networkmanager" ];
-
-  separateDebugInfo = true;
-  __structuredAttrs = true;
-
-  env.VERGEN_GIT_SHA = finalAttrs.src.tag;
-
-  nativeBuildInputs = [
-    rustPlatform.bindgenHook
-    cmake
-    just
-    libcosmicAppHook
-  ];
-
-  buildInputs = [
-    cosmic-randr
-    dav1d
-    libinput
-    linux-pam
-    udev
-    orca
-  ];
-
-  dontUseJustBuild = true;
-  dontUseJustCheck = true;
-
-  justFlags = [
-    "--set"
-    "prefix"
-    (placeholder "out")
-    "--set"
-    "cargo-target-dir"
-    "target/${stdenv.hostPlatform.rust.cargoShortTarget}"
-  ];
-
-  preFixup = ''
-    libcosmicAppWrapperArgs+=(
-      --prefix PATH : ${lib.makeBinPath [ cosmic-randr ]}
-      --set-default X11_BASE_RULES_XML ${xkeyboard_config}/share/X11/xkb/rules/base.xml
-      --set-default X11_BASE_EXTRA_RULES_XML ${xkeyboard_config}/share/X11/xkb/rules/extra.xml
-    )
-  '';
-
-  passthru = {
-    tests = {
-      inherit (nixosTests)
-        cosmic
-        cosmic-autologin
-        cosmic-noxwayland
-        cosmic-autologin-noxwayland
-        ;
-    };
-  };
-
-  meta = {
-    homepage = "https://github.com/pop-os/cosmic-greeter";
-    description = "Greeter for the COSMIC Desktop Environment";
+  meta = (old.meta or { }) // {
+    description = "COSMIC greeter with lock-screen user switching";
     mainProgram = "cosmic-greeter";
-    license = lib.licenses.gpl3Only;
-    teams = [ lib.teams.cosmic ];
-    platforms = lib.platforms.linux;
   };
 })

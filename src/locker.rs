@@ -18,8 +18,9 @@ use cosmic::iced::{
 use cosmic::surface::action::LiveSettings;
 use cosmic::{Element, executor, surface, theme, widget};
 use cosmic_config::CosmicConfigEntry;
-use cosmic_greeter_daemon::{TimeAppletConfig, UserData};
+use cosmic_greeter_daemon::{TimeAppletConfig, UserData, UserFilter, UserSummary};
 use std::any::TypeId;
+use std::error::Error;
 use std::ffi::{CStr, CString};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -34,9 +35,97 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::WlOutput;
+use zbus::{Connection, proxy};
 
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
 use crate::fl;
+
+#[proxy(
+    interface = "com.system76.CosmicGreeter",
+    default_service = "com.system76.CosmicGreeter",
+    default_path = "/com/system76/CosmicGreeter"
+)]
+trait Greeter {
+    async fn get_user_list(&self) -> zbus::Result<String>;
+    async fn switch_user(&self, username: &str) -> zbus::Result<()>;
+}
+
+async fn user_list_dbus() -> Result<Vec<UserSummary>, Box<dyn Error + Send + Sync>> {
+    let connection = Connection::system().await?;
+    let proxy = GreeterProxy::new(&connection).await?;
+    let reply = proxy.get_user_list().await?;
+    Ok(ron::from_str(&reply)?)
+}
+
+async fn switch_user_dbus(username: String) -> Result<(), String> {
+    let connection = Connection::system()
+        .await
+        .map_err(|err| format!("failed to connect to the system bus: {err}"))?;
+    let proxy = GreeterProxy::new(&connection)
+        .await
+        .map_err(|err| format!("failed to contact the greeter daemon: {err}"))?;
+    proxy.switch_user(&username).await.map_err(|err| {
+        tracing::warn!("failed to switch to {username}: {err}");
+        err.to_string()
+    })
+}
+
+async fn fallback_user_summaries() -> Vec<UserSummary> {
+    let user_filter = UserFilter::new().await;
+    /* unsafe */
+    {
+        pwd::Passwd::iter()
+            .filter(|user| user_filter.filter(user))
+            .map(UserData::from)
+            .map(|data| UserSummary {
+                uid: data.uid,
+                name: data.name,
+                full_name: data.full_name,
+                icon_opt: data.icon_opt,
+                logged_in: false,
+            })
+            .collect()
+    }
+}
+
+/// Load the account switcher list from the privileged daemon, falling back to
+/// `/etc/passwd` if the daemon is unavailable.
+async fn load_user_summaries(current: UserData) -> Vec<UserSummary> {
+    let mut users = match user_list_dbus().await {
+        Ok(users) => users,
+        Err(err) => {
+            warn!("failed to load user list from daemon: {err}");
+            fallback_user_summaries().await
+        }
+    };
+
+    if !users.iter().any(|user| user.name == current.name) {
+        users.push(UserSummary {
+            uid: current.uid,
+            name: current.name.clone(),
+            full_name: current.full_name.clone(),
+            icon_opt: None,
+            logged_in: true,
+        });
+    }
+
+    for user in &mut users {
+        if user.name == current.name {
+            user.logged_in = true;
+        }
+    }
+
+    let current_name = current.name;
+    users.sort_by(|a, b| {
+        let a_current = a.name == current_name;
+        let b_current = b.name == current_name;
+        b_current
+            .cmp(&a_current)
+            .then(b.logged_in.cmp(&a.logged_in))
+            .then_with(|| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()))
+    });
+    users
+}
 
 fn lockfile_opt() -> Option<PathBuf> {
     let runtime_dir = dirs::runtime_dir()?;
@@ -87,6 +176,8 @@ pub fn main(user: pwd::Passwd) -> Result<(), Box<dyn std::error::Error>> {
             .take()
             .map(widget::image::Handle::from_bytes),
         user_data,
+        users: Vec::new(),
+        user_icons: Vec::new(),
         lockfile_opt: lockfile_opt(),
         #[cfg(feature = "logind")]
         logind_available: crate::logind::is_available(),
@@ -252,6 +343,8 @@ impl pam_client::ConversationHandler for Conversation {
 pub struct Flags {
     user_data: UserData,
     user_icon: Option<widget::image::Handle>,
+    users: Vec<UserSummary>,
+    user_icons: Vec<Option<widget::image::Handle>>,
     lockfile_opt: Option<PathBuf>,
     logind_available: bool,
 }
@@ -260,6 +353,8 @@ pub struct Flags {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Dropdown {
     Keyboard,
+    User,
+    UserAvatar,
 }
 
 /// Messages that are used specifically by our [`App`].
@@ -281,6 +376,9 @@ pub enum Message {
     Error(String),
     Lock,
     Unlock,
+    UsersLoaded(Vec<UserSummary>),
+    SwitchUser(String),
+    SwitchUserResult(Result<(), String>),
 }
 
 impl From<common::Message> for Message {
@@ -318,9 +416,101 @@ pub struct App {
     inhibit_opt: Option<Arc<OwnedFd>>,
     value_tx_opt: Option<mpsc::Sender<String>>,
     authenticating: bool,
+    switching_user_opt: Option<String>,
+    switch_error_opt: Option<String>,
 }
 
 impl App {
+    fn dropdown_menu<'a>(
+        &'a self,
+        surface_id: SurfaceId,
+        items: Vec<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let item_cnt = items.len();
+
+        let items = widget::menu::menu_column::MenuColumn::with_children(items);
+        let items = if item_cnt > 7 {
+            Element::from(
+                widget::scrollable(items).height(Length::Fixed(DEFAULT_MENU_ITEM_HEIGHT * 7.)),
+            )
+        } else {
+            Element::from(items)
+        };
+
+        let menu: widget::Container<'_, Message, cosmic::prelude::Theme> = widget::container(items)
+            .padding(1)
+            //TODO: move style to libcosmic
+            .class(theme::Container::custom(|theme| {
+                let cosmic = theme.cosmic();
+                let component = &cosmic.background(theme.transparent).component;
+                widget::container::Style {
+                    icon_color: Some(component.on.into()),
+                    text_color: Some(component.on.into()),
+                    background: Some(Background::Color(component.base.into())),
+                    border: Border {
+                        radius: 8.0.into(),
+                        width: 1.0,
+                        color: component.divider.into(),
+                    },
+                    ..Default::default()
+                }
+            }))
+            .width(Length::Fixed(240.0));
+
+        if let Some(t) = self.common.rectangle_tracker.as_ref() {
+            Element::from(t.container((surface_id, true), menu))
+        } else {
+            menu.into()
+        }
+    }
+
+    fn user_menu_items(&self) -> Vec<Element<'_, Message>> {
+        let mut items = Vec::with_capacity(self.flags.users.len());
+        for (i, user) in self.flags.users.iter().enumerate() {
+            let is_current = user.name == self.flags.user_data.name;
+            let icon: Element<'_, Message> = if let Some(handle) = self
+                .flags
+                .user_icons
+                .get(i)
+                .and_then(|handle| handle.as_ref())
+            {
+                Element::from(
+                    widget::image(handle)
+                        .width(Length::Fixed(28.0))
+                        .height(Length::Fixed(28.0))
+                        .content_fit(iced::ContentFit::Cover),
+                )
+            } else {
+                Element::from(widget::icon::from_name("system-users-symbolic").size(28))
+            };
+
+            let mut details = widget::column::with_capacity(2).spacing(1.0).push(
+                widget::text(&user.full_name)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            );
+            if user.full_name != user.name {
+                details = details.push(widget::text(&user.name).size(12));
+            }
+
+            let mut row = widget::row::with_capacity(4)
+                .spacing(10.0)
+                .align_y(Alignment::Center)
+                .push(icon)
+                .push(details);
+            if is_current {
+                row = row.push(widget::icon::from_name("object-select-symbolic").size(16));
+            } else if user.logged_in {
+                row = row.push(widget::text(fl!("logged-in")).size(12));
+            }
+
+            items.push(Element::from(
+                widget::menu::menu_button(vec![row.into()])
+                    .on_press(Message::SwitchUser(user.name.clone())),
+            ));
+        }
+        items
+    }
+
     fn menu(&self, surface_id: SurfaceId) -> Element<'_, Message> {
         let window_width = self
             .common
@@ -376,47 +566,6 @@ impl App {
                     .on_press(message),
                 )
             };
-            let dropdown_menu = |items: Vec<_>| {
-                let item_cnt = items.len();
-
-                let items = widget::menu::menu_column::MenuColumn::with_children(items);
-                let items = if item_cnt > 7 {
-                    Element::from(
-                        widget::scrollable(items)
-                            .height(Length::Fixed(DEFAULT_MENU_ITEM_HEIGHT * 7.)),
-                    )
-                } else {
-                    Element::from(items)
-                };
-
-                let menu: widget::Container<'_, Message, cosmic::prelude::Theme> =
-                    widget::container(items)
-                        .padding(1)
-                        //TODO: move style to libcosmic
-                        .class(theme::Container::custom(|theme| {
-                            let cosmic = theme.cosmic();
-                            let component = &cosmic.background(theme.transparent).component;
-                            widget::container::Style {
-                                icon_color: Some(component.on.into()),
-                                text_color: Some(component.on.into()),
-                                background: Some(Background::Color(component.base.into())),
-                                border: Border {
-                                    radius: 8.0.into(),
-                                    width: 1.0,
-                                    color: component.divider.into(),
-                                },
-                                ..Default::default()
-                            }
-                        }))
-                        .width(Length::Fixed(240.0));
-
-                if let Some(t) = self.common.rectangle_tracker.as_ref() {
-                    Element::from(t.container((surface_id, true), menu))
-                } else {
-                    menu.into()
-                }
-            };
-
             let mut input_button = widget::popover(
                 widget::container(
                     widget::button::custom(
@@ -446,8 +595,33 @@ impl App {
                         Message::KeyboardLayout(i),
                     ));
                 }
-                input_button = input_button.popup(dropdown_menu(items));
+                input_button = input_button.popup(self.dropdown_menu(surface_id, items));
             }
+
+            // Account switcher. Selecting another account either activates an
+            // existing session or opens a login screen for that user on a new
+            // VT, leaving this session alive and locked.
+            let user_button: Option<Element<'_, Message>> = if self.flags.users.len() > 1 {
+                let mut user_button = widget::popover(
+                    widget::button::custom(widget::icon::from_name("system-users-symbolic"))
+                        .padding(12.0)
+                        .on_press(Message::DropdownToggle(Dropdown::User)),
+                )
+                .position(widget::popover::Position::Bottom);
+
+                if matches!(self.dropdown_opt, Some(Dropdown::User)) {
+                    user_button =
+                        user_button.popup(self.dropdown_menu(surface_id, self.user_menu_items()));
+                }
+
+                Some(Element::from(widget::tooltip(
+                    user_button,
+                    widget::text(fl!("switch-user")),
+                    widget::tooltip::Position::Top,
+                )))
+            } else {
+                None
+            };
 
             //TODO: implement these buttons
             let mut button_row = iced::widget::row![
@@ -471,6 +645,9 @@ impl App {
                     widget::tooltip::Position::Top
                 ),
             ];
+            if let Some(user_button) = user_button {
+                button_row = button_row.push(user_button);
+            }
             if cfg!(feature = "logind") && self.flags.logind_available {
                 button_row = button_row.push(widget::tooltip(
                     widget::button::custom(widget::icon::from_name("system-suspend-symbolic"))
@@ -507,30 +684,42 @@ impl App {
             // Bottom of the password text input field should align with bottom of time widget
             column = column.push(widget::space::vertical().height(Length::Fixed(space_height)));
 
-            // Display user icon or empty transparent box
-            if let Some(icon_handle) = &self.flags.user_icon {
-                column = column.push(
-                    widget::container(
-                        widget::image(icon_handle)
-                            .width(Length::Fixed(78.0))
-                            .height(Length::Fixed(78.0))
-                            .content_fit(iced::ContentFit::Fill),
-                    )
+            // Display user icon. Clicking it opens the same account switcher as
+            // the toolbar button when more than one account is available.
+            let avatar: Element<'_, Message> = if let Some(icon_handle) = &self.flags.user_icon {
+                Element::from(
+                    widget::image(icon_handle)
+                        .width(Length::Fixed(78.0))
+                        .height(Length::Fixed(78.0))
+                        .content_fit(iced::ContentFit::Fill),
+                )
+            } else {
+                Element::from(widget::icon::from_name("system-users-symbolic").size(78))
+            };
+
+            let avatar = if self.flags.users.len() > 1 {
+                let mut popover = widget::popover(
+                    widget::button::custom(avatar)
+                        .padding(0.0)
+                        .class(theme::Button::Transparent)
+                        .on_press(Message::DropdownToggle(Dropdown::UserAvatar)),
+                )
+                .position(widget::popover::Position::Bottom);
+                if matches!(self.dropdown_opt, Some(Dropdown::UserAvatar)) {
+                    popover = popover.popup(self.dropdown_menu(surface_id, self.user_menu_items()));
+                }
+                Element::from(popover)
+            } else {
+                avatar
+            };
+
+            column = column.push(
+                widget::container(avatar)
                     .padding(0.0)
                     .width(Length::Fill)
                     .height(Length::Fixed(78.0))
                     .align_x(Alignment::Center),
-                );
-            } else {
-                // Empty transparent box for users without icons
-                column = column.push(
-                    widget::container(widget::space::horizontal().width(Length::Fixed(78.0)))
-                        .padding(0.0)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(78.0))
-                        .align_x(Alignment::Center),
-                );
-            }
+            );
 
             column = column.push(
                 widget::container(widget::text::title4(&self.flags.user_data.full_name))
@@ -615,6 +804,25 @@ impl App {
                 }
             } else {
                 column = column.push(widget::text(""));
+            }
+
+            if let Some(username) = &self.switching_user_opt {
+                column = column.push(
+                    widget::container(
+                        widget::row::with_capacity(2)
+                            .spacing(8.0)
+                            .align_y(Alignment::Center)
+                            .push(widget::indeterminate_circular().size(16.0).bar_height(2.0))
+                            .push(widget::text(fl!("switching-user", user = username))),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                );
+            } else if let Some(error) = &self.switch_error_opt {
+                column = column.push(
+                    widget::text(error)
+                        .class(theme::Text::Color(iced::Color::from_rgb(1.0, 0.0, 0.0))),
+                );
             }
 
             widget::container(column)
@@ -707,7 +915,14 @@ impl cosmic::Application for App {
             inhibit_opt: None,
             value_tx_opt: None,
             authenticating: false,
+            switching_user_opt: None,
+            switch_error_opt: None,
         };
+
+        let user_data = app.flags.user_data.clone();
+        let user_list_task = cosmic::Task::future(async move {
+            cosmic::action::app(Message::UsersLoaded(load_user_summaries(user_data).await))
+        });
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
             if already_locked {
@@ -726,7 +941,7 @@ impl cosmic::Application for App {
             lock()
         };
 
-        (app, Task::batch([task, common_task]))
+        (app, Task::batch([task, common_task, user_list_task]))
     }
 
     /// Handle application events here.
@@ -983,8 +1198,15 @@ impl cosmic::Application for App {
                         ))
                         .abortable();
 
-                    let mut commands = Vec::with_capacity(self.common.surface_ids.len() + 1);
+                    let mut commands = Vec::with_capacity(self.common.surface_ids.len() + 2);
                     commands.push(locked_task);
+                    // Refresh account/session state each time the screen locks.
+                    let user_data = self.flags.user_data.clone();
+                    commands.push(cosmic::Task::future(async move {
+                        cosmic::action::app(Message::UsersLoaded(
+                            load_user_summaries(user_data).await,
+                        ))
+                    }));
 
                     self.state = State::Locked {
                         task_handle: locked_handle,
@@ -1147,6 +1369,8 @@ impl cosmic::Application for App {
                     self.value_tx_opt = None;
                     // Reset authenticating state
                     self.authenticating = false;
+                    self.switching_user_opt = None;
+                    self.switch_error_opt = None;
                     // Try to create lockfile when locking
                     if let Some(ref lockfile) = self.flags.lockfile_opt
                         && let Err(err) = fs::File::create(lockfile)
@@ -1174,6 +1398,8 @@ impl cosmic::Application for App {
                         self.value_tx_opt = None;
                         // Stop authenticating
                         self.authenticating = false;
+                        self.switching_user_opt = None;
+                        self.switch_error_opt = None;
 
                         // Try to delete lockfile when unlocking
                         if let Some(ref lockfile) = self.flags.lockfile_opt
@@ -1203,6 +1429,50 @@ impl cosmic::Application for App {
                     State::Unlocking | State::Unlocked => {
                         tracing::info!("session already unlocking or unlocked");
                     }
+                }
+            }
+            Message::UsersLoaded(mut users) => {
+                self.flags.user_icons = users
+                    .iter_mut()
+                    .map(|user| user.icon_opt.take().map(widget::image::Handle::from_bytes))
+                    .collect();
+                self.flags.users = users;
+            }
+            Message::SwitchUser(username) => {
+                if self.switching_user_opt.is_some() {
+                    return Task::none();
+                }
+                let was_open = matches!(
+                    self.dropdown_opt,
+                    Some(Dropdown::User | Dropdown::UserAvatar)
+                );
+                self.dropdown_opt = None;
+                self.switch_error_opt = None;
+                let close = if was_open {
+                    self.common.dropdown_blur_rects(false)
+                } else {
+                    Task::none()
+                };
+
+                if username == self.flags.user_data.name {
+                    return close;
+                }
+
+                self.switching_user_opt = Some(username.clone());
+                return Task::batch([
+                    close,
+                    cosmic::Task::future(async move {
+                        cosmic::action::app(Message::SwitchUserResult(
+                            switch_user_dbus(username).await,
+                        ))
+                    }),
+                ]);
+            }
+            Message::SwitchUserResult(result) => {
+                self.switching_user_opt = None;
+                if let Err(error) = result {
+                    tracing::warn!("user switch failed: {error}");
+                    self.switch_error_opt = Some(error);
                 }
             }
             Message::Surface(a) => {

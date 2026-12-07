@@ -1,6 +1,10 @@
 # cosmic-greeter
 libcosmic greeter for greetd, which can be run inside cosmic-comp
 
+> **Fork note:** This branch adds lock-screen account switching. See
+> [`README-switch-user.md`](README-switch-user.md) for the feature, the
+> architecture, NixOS installation, and the VM test.
+
 ## Development
 
 This project uses [just](https://github.com/casey/just) as a command runner.

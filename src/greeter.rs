@@ -297,6 +297,12 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // The lock screen asks the daemon to start this greeter for a specific user
+    // when switching accounts. Prefer that user over the last-used user.
+    let preselect_username = std::env::var("COSMIC_GREETER_PRESELECT_USER")
+        .ok()
+        .filter(|username| !username.is_empty());
+
     let flags = Flags {
         user_icons: user_datas
             .iter_mut()
@@ -306,6 +312,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         sessions,
         greeter_config,
         greeter_config_handler,
+        preselect_username,
         #[cfg(feature = "logind")]
         logind_available: crate::logind::is_available(),
         #[cfg(not(feature = "logind"))]
@@ -326,6 +333,8 @@ pub struct Flags {
     sessions: HashMap<String, (Vec<String>, Vec<String>)>,
     greeter_config: CosmicGreeterConfig,
     greeter_config_handler: Option<cosmic_config::Config>,
+    /// User requested by the lock screen when starting this greeter instance.
+    preselect_username: Option<String>,
     logind_available: bool,
 }
 
@@ -1155,15 +1164,27 @@ impl cosmic::Application for App {
             .collect();
         usernames.sort_by(|a, b| a.1.cmp(&b.1));
 
+        // Highest priority: an explicit preselection from the lock screen's
+        // account switcher. Next: the last user who logged in. Finally: the
+        // first available user.
+        let preselected = flags.preselect_username.as_ref().and_then(|username| {
+            flags
+                .user_datas
+                .iter()
+                .find(|d| &d.name == username)
+                .map(|x| (x.name.clone(), NonZeroU32::new(x.uid)))
+        });
         let last_user = flags.greeter_config.last_user.as_ref();
 
-        let (username, uid) = last_user
-            .and_then(|last_user| {
-                flags
-                    .user_datas
-                    .iter()
-                    .find(|d| d.uid == last_user.get())
-                    .map(|x| (x.name.clone(), NonZeroU32::new(x.uid)))
+        let (username, uid) = preselected
+            .or_else(|| {
+                last_user.and_then(|last_user| {
+                    flags
+                        .user_datas
+                        .iter()
+                        .find(|d| d.uid == last_user.get())
+                        .map(|x| (x.name.clone(), NonZeroU32::new(x.uid)))
+                })
             })
             .or_else(|| {
                 flags

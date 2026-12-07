@@ -29,6 +29,9 @@ shutdown-timeout = The system will shut down automatically
   }
 suspend = Suspend
 user = User
+switch-user = Switch user
+logged-in = Signed in
+switching-user = Switching to { $user }…
 
 # Authentication errors
 auth-error-default = Authentication failed. Please try again.

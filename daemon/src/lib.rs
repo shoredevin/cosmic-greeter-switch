@@ -8,7 +8,18 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use zbus::Connection;
 
+pub mod switch;
+
 pub use cosmic_applets_config::time::TimeAppletConfig;
+
+/// Serializes operations that temporarily assume another user's identity in
+/// this process. `run_as_user` changes the effective UID/GID for the whole
+/// process, so two concurrent calls would otherwise be able to interleave.
+static RUN_AS_USER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn lock_run_as_user() -> tokio::sync::MutexGuard<'static, ()> {
+    RUN_AS_USER_LOCK.lock().await
+}
 pub use cosmic_bg_config::state::State as BgState;
 pub use cosmic_bg_config::{Color, Source as BgSource};
 pub use cosmic_comp_config::{CosmicCompConfig, XkbConfig, ZoomConfig};
@@ -129,6 +140,10 @@ impl UserData {
     }
 
     fn load_icon_as_user(&mut self) {
+        self.load_icon_as_user_impl(false);
+    }
+
+    fn load_icon_as_user_impl(&mut self, quiet: bool) {
         //TODO: use accountsservice?
         let icon_paths = [
             //IMPORTANT: This file is owned by root and safe to read (it won't be a link to /etc/shadow for example)
@@ -157,17 +172,38 @@ impl UserData {
                             return;
                         }
                         Err(err) => {
-                            tracing::error!("failed to read icon data {:?}: {:?}", icon_path, err);
+                            if quiet {
+                                tracing::debug!(
+                                    "failed to read icon data {:?}: {:?}",
+                                    icon_path,
+                                    err
+                                );
+                            } else {
+                                tracing::error!(
+                                    "failed to read icon data {:?}: {:?}",
+                                    icon_path,
+                                    err
+                                );
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    tracing::warn!("failed to open icon {:?}: {:?}", icon_path, err);
+                    // A missing avatar is the normal case for most accounts.
+                    if quiet {
+                        tracing::debug!("failed to open icon {:?}: {:?}", icon_path, err);
+                    } else {
+                        tracing::warn!("failed to open icon {:?}: {:?}", icon_path, err);
+                    }
                 }
             }
         }
 
-        tracing::error!("failed to load icon for user {:?}", self.name)
+        if quiet {
+            tracing::debug!("no icon found for user {:?}", self.name);
+        } else {
+            tracing::error!("failed to load icon for user {:?}", self.name);
+        }
     }
 
     pub fn load_config_as_user(&mut self) {
@@ -314,6 +350,27 @@ impl UserData {
                 );
             }
         };
+    }
+}
+
+/// Minimal per-user information needed to render an account switcher. Unlike
+/// [`UserData`] this does not include wallpapers or theme data, which keeps the
+/// response small and safe to load while the session is locked.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct UserSummary {
+    pub uid: u32,
+    pub name: String,
+    pub full_name: String,
+    pub icon_opt: Option<Vec<u8>>,
+    /// Whether this user currently has a non-greeter session on the seat.
+    pub logged_in: bool,
+}
+
+impl UserData {
+    /// Load only the user's avatar. This is used by [`UserSummary`] so the
+    /// daemon does not have to load each user's full desktop configuration.
+    pub fn load_icon_only(&mut self) {
+        self.load_icon_as_user_impl(true);
     }
 }
 
