@@ -63,6 +63,9 @@ in
       COSMIC_GREETER_GREETD_TEMPLATE = "/etc/cosmic-greeter/switch-greetd.toml";
       COSMIC_GREETER_RUN_DIR = "/run/cosmic-greeter/switch";
       COSMIC_GREETER_SEAT = cfg.seat;
+      # Mask/switch activity is logged at info level; keep it visible for
+      # diagnosing account switching.
+      RUST_LOG = "cosmic_greeter=info,cosmic_greeter_daemon=info";
     };
 
     # Root-owned directory for generated greetd configs and the uid -> VT map.

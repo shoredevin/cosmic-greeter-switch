@@ -86,6 +86,9 @@ trait LogindSession {
 
     #[zbus(property)]
     fn tty(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<String>;
 }
 
 #[zbus::proxy(
@@ -280,6 +283,8 @@ fn spawn_switch_watchdog(
     connection: &Connection,
     seat: &str,
     unit: &str,
+    vt: u32,
+    username: &str,
     previous_session: Option<String>,
 ) {
     let Some(previous_session) = previous_session else {
@@ -289,20 +294,21 @@ fn spawn_switch_watchdog(
     let connection = connection.clone();
     let seat = seat.to_string();
     let unit = unit.to_string();
+    let username = username.to_string();
 
     tokio::spawn(async move {
-        // If greetd could not start the greeter it will exit without a session.
-        // Do not leave the user on a dead VT; put the previous session back.
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        match unit_is_active(&connection, &unit).await {
-            Ok(false) => {
-                warn!("switch greeter {unit} exited; returning to {previous_session}");
-                if let Err(err) = activate_session(&connection, &seat, &previous_session).await {
-                    error!("failed to return to previous session {previous_session}: {err}");
-                }
-            }
-            Ok(true) => {}
-            Err(err) => warn!("could not query state of {unit}: {err}"),
+        // If greetd could not start the greeter, do not leave the user on a
+        // dead VT; put the previous session back. A greetd unit can be
+        // "active" while its greeter session is already gone, so check the
+        // session rather than just the unit.
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        if switch_session_healthy(&connection, &seat, vt, &username).await {
+            return;
+        }
+
+        warn!("switch greeter {unit} has no healthy session; returning to {previous_session}");
+        if let Err(err) = activate_session(&connection, &seat, &previous_session).await {
+            error!("failed to return to previous session {previous_session}: {err}");
         }
     });
 }
@@ -332,6 +338,66 @@ async fn mask_getty_for_vt(connection: &Connection, vt: u32) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A switch greeter is only reusable if it actually has a live greeter session
+/// on its VT, or if the requested user has already logged in there. A greetd
+/// unit can remain "active" after its greeter session has closed (for example
+/// if cosmic-comp failed); switching to such a unit leaves the user on a
+/// dead/tty VT.
+async fn switch_session_healthy(
+    connection: &Connection,
+    seat: &str,
+    vt: u32,
+    target_user: &str,
+) -> bool {
+    let Ok(manager) = LogindManagerProxy::new(connection).await else {
+        return false;
+    };
+    let Ok(sessions) = manager.list_sessions().await else {
+        return false;
+    };
+    let expected_tty = format!("tty{vt}");
+
+    for (_id, _uid, user, session_seat, path) in sessions {
+        if session_seat != seat {
+            continue;
+        }
+        let Ok(session) = session_proxy(connection, path).await else {
+            continue;
+        };
+        let Ok(tty) = session.tty().await else {
+            continue;
+        };
+        if tty != expected_tty {
+            continue;
+        }
+        let class = session.class().await.unwrap_or_default();
+        let is_target = (class == "greeter") || (class == "user" && user == target_user);
+        if !is_target {
+            continue;
+        }
+        let state = session.state().await.unwrap_or_default();
+        if state != "closing" {
+            return true;
+        }
+    }
+
+    false
+}
+
+async fn stop_unit_and_wait(connection: &Connection, unit: &str) -> Result<()> {
+    let manager = SystemdManagerProxy::new(connection).await?;
+    let _ = manager.stop_unit(unit, "replace").await;
+
+    for _ in 0..50 {
+        if !unit_is_active(connection, unit).await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    bail!("timed out stopping stale switch greeter {unit}")
 }
 
 async fn unit_is_active(connection: &Connection, unit: &str) -> Result<bool> {
@@ -519,15 +585,20 @@ async fn start_greeter(
     username: &str,
 ) -> Result<()> {
     let unit = unit_name(uid);
+    let previous_session = active_session_id(connection, &config.seat).await;
+
     if unit_is_active(connection, &unit).await.unwrap_or(false) {
-        if let Some(vt) = read_vt(config, uid) {
+        if let Some(vt) = read_vt(config, uid)
+            && switch_session_healthy(connection, &config.seat, vt, username).await
+        {
             info!("switching to existing greeter on VT {vt} for {username}");
             switch_vt(connection, &config.seat, vt).await?;
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    let previous_session = active_session_id(connection, &config.seat).await;
+        warn!("switch greeter {unit} is active but has no healthy session; restarting it");
+        stop_unit_and_wait(connection, &unit).await?;
+    }
 
     let vt = match next_vt() {
         Some(vt) => vt,
@@ -566,6 +637,13 @@ async fn start_greeter(
         .args(["--collect", "--unit", &unit, "--description", &description])
         .arg(format!("--property=Conflicts=getty@tty{vt}.service"))
         .arg(format!("--property=After=getty@tty{vt}.service"))
+        // If greetd exits because its greeter failed to start, retry it like
+        // the main greetd.service does at boot. A stale/hung unit is handled
+        // by the health check above on the next switch.
+        .arg("--property=Restart=always")
+        .arg("--property=RestartSec=1")
+        .arg("--property=StartLimitBurst=5")
+        .arg("--property=StartLimitIntervalSec=30")
         .arg("--")
         .arg(&config.greetd)
         .arg("--config")
@@ -579,7 +657,14 @@ async fn start_greeter(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             spawn_detached(config, &config_path)?;
             switch_vt(connection, &config.seat, vt).await?;
-            spawn_switch_watchdog(connection, &config.seat, &unit, previous_session);
+            spawn_switch_watchdog(
+                connection,
+                &config.seat,
+                &unit,
+                vt,
+                username,
+                previous_session,
+            );
             info!("started detached switch greeter for {username} on VT {vt}");
             return Ok(());
         }
@@ -609,7 +694,14 @@ async fn start_greeter(
     // logind grants the new session device access on a VT that is already
     // active, avoiding a gap in which neither compositor has DRM access.
     switch_vt(connection, &config.seat, vt).await?;
-    spawn_switch_watchdog(connection, &config.seat, &unit, previous_session);
+    spawn_switch_watchdog(
+        connection,
+        &config.seat,
+        &unit,
+        vt,
+        username,
+        previous_session,
+    );
     info!("started switch greeter for {username} on VT {vt} ({unit})");
     Ok(())
 }
