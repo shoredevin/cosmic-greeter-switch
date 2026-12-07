@@ -109,12 +109,14 @@ trait LogindSeat {
 trait SystemdManager {
     async fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
 
+    // systemd 262 declares this as `asbb -> a(sss)` (the boolean
+    // `carries_install_info` output was removed from the introspection).
     async fn mask_unit_files(
         &self,
         files: &[&str],
         runtime: bool,
         force: bool,
-    ) -> zbus::Result<(bool, Vec<(String, String, String)>)>;
+    ) -> zbus::Result<Vec<(String, String, String)>>;
 
     async fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
 }
