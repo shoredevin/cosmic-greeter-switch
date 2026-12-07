@@ -455,7 +455,7 @@ impl App {
                     ..Default::default()
                 }
             }))
-            .width(Length::Fixed(240.0));
+            .width(Length::Fixed(300.0));
 
         if let Some(t) = self.common.rectangle_tracker.as_ref() {
             Element::from(t.container((surface_id, true), menu))
@@ -484,16 +484,26 @@ impl App {
                 Element::from(widget::icon::from_name("system-users-symbolic").size(28))
             };
 
-            let mut details = widget::column::with_capacity(2).spacing(1.0).push(
-                widget::text(&user.full_name)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            );
+            let mut details = widget::column::with_capacity(2)
+                .spacing(1.0)
+                .width(Length::Fill)
+                .push(
+                    widget::text(&user.full_name)
+                        .width(Length::Fill)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+                );
             if user.full_name != user.name {
-                details = details.push(widget::text(&user.name).size(12));
+                details = details.push(
+                    widget::text(&user.name)
+                        .width(Length::Fill)
+                        .size(12)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+                );
             }
 
             let mut row = widget::row::with_capacity(4)
                 .spacing(10.0)
+                .width(Length::Fill)
                 .align_y(Alignment::Center)
                 .push(icon)
                 .push(details);
@@ -503,8 +513,14 @@ impl App {
                 row = row.push(widget::text(fl!("logged-in")).size(12));
             }
 
+            // The default menu_button is 36px high, which clips the second
+            // (username) line. Use a taller card for the two-line user rows.
             items.push(Element::from(
-                widget::menu::menu_button(vec![row.into()])
+                widget::button::custom(row)
+                    .padding([6, 16])
+                    .width(Length::Fill)
+                    .height(Length::Fixed(52.0))
+                    .class(theme::Button::MenuItem)
                     .on_press(Message::SwitchUser(user.name.clone())),
             ));
         }
