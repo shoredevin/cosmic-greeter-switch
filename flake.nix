@@ -147,6 +147,17 @@
                     f"test \"$(cat /sys/class/tty/tty0/active)\" = tty{switch_vt}",
                     timeout=60,
                 )
+                # The text getty must not steal the VT from the greeter.
+                machine.succeed(
+                    f"systemctl is-enabled getty@tty{switch_vt}.service 2>&1 | grep -q masked"
+                )
+                machine.succeed(
+                    f"systemctl is-enabled autovt@tty{switch_vt}.service 2>&1 | grep -q masked"
+                )
+                machine.wait_until_succeeds(
+                    f"test \"$(systemctl is-active getty@tty{switch_vt}.service || true)\" != active",
+                    timeout=30,
+                )
                 machine.succeed("pgrep -u alice -x cosmic-session")
           '';
         };

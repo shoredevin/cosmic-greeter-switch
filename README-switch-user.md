@@ -235,6 +235,29 @@ journalctl -b -u cosmic-greeter-daemon -f
 journalctl -b -u cosmic-greeter-switch-$(id -u miya) -f
 ```
 
+### If the switch VT shows a text console instead of the greeter
+
+`systemd-logind` normally starts `getty@ttyN` as soon as a VT becomes active.
+The daemon runtime-masks `getty@ttyN` and `autovt@ttyN` and stops any existing
+getty before starting the switch greeter, so the greeter should own the VT. It
+also switches back to the previous session after 10 seconds if the transient
+greetd unit exits without starting a greeter.
+
+If you still see a tty, the greeter itself failed. Check:
+
+```sh
+journalctl -b -u cosmic-greeter-daemon --no-pager | tail -80
+journalctl -b -u 'cosmic-greeter-switch-*' --no-pager | tail -120
+loginctl list-sessions
+```
+
+The generated config and VT are in `/run/cosmic-greeter/switch/`. To undo a
+runtime getty mask for a VT (for example after testing):
+
+```sh
+sudo systemctl unmask --runtime getty@tty2.service autovt@tty2.service
+```
+
 ## Development
 
 ```sh

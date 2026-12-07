@@ -24,7 +24,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use zbus::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -96,6 +96,9 @@ trait LogindSeat {
     async fn activate_session(&self, session_id: &str) -> zbus::Result<()>;
 
     async fn switch_to(&self, vtnr: u32) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn active_session(&self) -> zbus::Result<(String, OwnedObjectPath)>;
 }
 
 #[zbus::proxy(
@@ -105,6 +108,15 @@ trait LogindSeat {
 )]
 trait SystemdManager {
     async fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
+
+    async fn mask_unit_files(
+        &self,
+        files: &[&str],
+        runtime: bool,
+        force: bool,
+    ) -> zbus::Result<(bool, Vec<(String, String, String)>)>;
+
+    async fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[zbus::proxy(
@@ -256,9 +268,67 @@ async fn activate_session(connection: &Connection, seat: &str, session_id: &str)
     Ok(())
 }
 
+async fn active_session_id(connection: &Connection, seat: &str) -> Option<String> {
+    let seat = seat_proxy(connection, seat).await.ok()?;
+    let (id, _path) = seat.active_session().await.ok()?;
+    if id.is_empty() { None } else { Some(id) }
+}
+
+fn spawn_switch_watchdog(
+    connection: &Connection,
+    seat: &str,
+    unit: &str,
+    previous_session: Option<String>,
+) {
+    let Some(previous_session) = previous_session else {
+        return;
+    };
+
+    let connection = connection.clone();
+    let seat = seat.to_string();
+    let unit = unit.to_string();
+
+    tokio::spawn(async move {
+        // If greetd could not start the greeter it will exit without a session.
+        // Do not leave the user on a dead VT; put the previous session back.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        match unit_is_active(&connection, &unit).await {
+            Ok(false) => {
+                warn!("switch greeter {unit} exited; returning to {previous_session}");
+                if let Err(err) = activate_session(&connection, &seat, &previous_session).await {
+                    error!("failed to return to previous session {previous_session}: {err}");
+                }
+            }
+            Ok(true) => {}
+            Err(err) => warn!("could not query state of {unit}: {err}"),
+        }
+    });
+}
+
 async fn switch_vt(connection: &Connection, seat: &str, vt: u32) -> Result<()> {
     let seat = seat_proxy(connection, seat).await?;
     seat.switch_to(vt).await?;
+    Ok(())
+}
+
+/// Stop and runtime-mask the text getty on a VT we are about to use for a
+/// graphical greeter. Without this, logind's `autovt@ttyN` starts a login
+/// prompt as soon as the VT becomes active, and the user lands on a tty
+/// instead of the COSMIC greeter.
+async fn mask_getty_for_vt(connection: &Connection, vt: u32) -> Result<()> {
+    let manager = SystemdManagerProxy::new(connection).await?;
+    let units = [
+        format!("getty@{vt}.service"),
+        format!("autovt@{vt}.service"),
+    ];
+    let refs: Vec<&str> = units.iter().map(String::as_str).collect();
+
+    manager.mask_unit_files(&refs, true, true).await?;
+    for unit in &units {
+        // Ignore "not loaded" and similar errors: masking is the important part.
+        let _ = manager.stop_unit(unit, "replace").await;
+    }
+
     Ok(())
 }
 
@@ -455,12 +525,22 @@ async fn start_greeter(
         return Ok(());
     }
 
+    let previous_session = active_session_id(connection, &config.seat).await;
+
     let vt = match next_vt() {
         Some(vt) => vt,
         None => fallback_vt(connection, &config.seat)
             .await
             .ok_or_else(|| eyre!("no free virtual terminal available"))?,
     };
+
+    // Keep logind from starting a text getty when this VT becomes active. The
+    // greeter needs to own the VT; otherwise the user is left at a tty.
+    if let Err(err) = mask_getty_for_vt(connection, vt).await {
+        warn!("failed to mask getty on VT {vt}: {err}");
+    } else {
+        info!("masked text getty on VT {vt}");
+    }
 
     prepare_run_dir(&config.run_dir)?;
 
@@ -497,6 +577,7 @@ async fn start_greeter(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             spawn_detached(config, &config_path)?;
             switch_vt(connection, &config.seat, vt).await?;
+            spawn_switch_watchdog(connection, &config.seat, &unit, previous_session);
             info!("started detached switch greeter for {username} on VT {vt}");
             return Ok(());
         }
@@ -526,6 +607,7 @@ async fn start_greeter(
     // logind grants the new session device access on a VT that is already
     // active, avoiding a gap in which neither compositor has DRM access.
     switch_vt(connection, &config.seat, vt).await?;
+    spawn_switch_watchdog(connection, &config.seat, &unit, previous_session);
     info!("started switch greeter for {username} on VT {vt} ({unit})");
     Ok(())
 }

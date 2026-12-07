@@ -52,8 +52,8 @@ nixos-rebuild build --flake .#office
 
 Because this repository is a `path:` flake input, its contents are pinned by a
 narHash in `/home/dshore/Documents/nix_config/flake.lock`. After pulling a
-change to the fork (for example the D-Bus policy fix), refresh the input before
-rebuilding:
+change to the fork (the D-Bus policy fix and the getty/VT fixes), refresh the
+input before rebuilding:
 
 ```sh
 cd /home/dshore/Documents/nix_config
