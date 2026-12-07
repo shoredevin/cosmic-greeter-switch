@@ -19,7 +19,11 @@ When the session is locked:
   "Signed in" marker for accounts that already have a session.
 * Choosing the current account just closes the menu.
 * Choosing another account that **already has a session** activates that
-  session through `logind` (same as Ctrl+Alt+F<n>).
+  session through `logind` (same as Ctrl+Alt+F<n>). The login greeter performs
+  the same check before starting a new session, so selecting a user who is
+  already logged in resumes their session instead of creating a second one.
+  (Two sessions for the same user would collide on the per-user
+  `com.system76.CosmicSession` D-Bus name and break things like logout.)
 * Choosing another account that is **not logged in** starts a normal COSMIC
   login screen for that account on a **free virtual terminal**. The user is
   preselected, enters their password, and gets their own session.
