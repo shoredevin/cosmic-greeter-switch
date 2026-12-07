@@ -323,12 +323,16 @@ async fn switch_vt(connection: &Connection, seat: &str, vt: u32) -> Result<()> {
 /// graphical greeter. Without this, logind's `autovt@ttyN` starts a login
 /// prompt as soon as the VT becomes active, and the user lands on a tty
 /// instead of the COSMIC greeter.
+fn getty_units(vt: u32) -> [String; 2] {
+    [
+        format!("getty@tty{vt}.service"),
+        format!("autovt@tty{vt}.service"),
+    ]
+}
+
 async fn mask_getty_for_vt(connection: &Connection, vt: u32) -> Result<()> {
     let manager = SystemdManagerProxy::new(connection).await?;
-    let units = [
-        format!("getty@{vt}.service"),
-        format!("autovt@{vt}.service"),
-    ];
+    let units = getty_units(vt);
     let refs: Vec<&str> = units.iter().map(String::as_str).collect();
 
     manager.mask_unit_files(&refs, true, true).await?;
@@ -766,6 +770,13 @@ mod tests {
         assert!(rendered.contains("X=alice"));
         assert!(!rendered.contains("@VT@"));
         assert!(!rendered.contains("@USERNAME@"));
+    }
+
+    #[test]
+    fn getty_unit_names_include_tty_prefix() {
+        let units = getty_units(2);
+        assert_eq!(units[0], "getty@tty2.service");
+        assert_eq!(units[1], "autovt@tty2.service");
     }
 
     #[test]
