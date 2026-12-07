@@ -48,6 +48,32 @@ To build without activating:
 nixos-rebuild build --flake .#office
 ```
 
+## Updating after a fork change
+
+Because this repository is a `path:` flake input, its contents are pinned by a
+narHash in `/home/dshore/Documents/nix_config/flake.lock`. After pulling a
+change to the fork (for example the D-Bus policy fix), refresh the input before
+rebuilding:
+
+```sh
+cd /home/dshore/Documents/nix_config
+nix flake update cosmic-greeter-switch
+sudo nixos-rebuild switch --flake .#office
+```
+
+If you previously saw:
+
+```
+org.freedesktop.DBus.Error.AccessDenied: Sender is not authorized to send message
+```
+
+the installed policy was still the upstream one, which only permits the
+`cosmic-greeter` group. The fork's
+`dbus/com.system76.CosmicGreeter.conf` now also allows normal users to call
+`GetUserList` and `SwitchUser` (but not `GetUserData`). A rebuild reinstalls the
+policy and NixOS reloads `dbus-broker`; if the error persists until a reboot,
+restart `dbus-broker.service` explicitly.
+
 ## 4. Verify after rebuilding
 
 ```sh

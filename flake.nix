@@ -113,9 +113,9 @@
 
             bob_uid = machine.succeed("id -u bob").strip()
 
-            with subtest("the daemon exposes the account list"):
+            with subtest("the daemon exposes the account list to the locker user"):
                 user_list = machine.succeed(
-                    "dbus-send --system --print-reply "
+                    "runuser -u alice -- dbus-send --system --print-reply "
                     "--dest=com.system76.CosmicGreeter "
                     "/com/system76/CosmicGreeter "
                     "com.system76.CosmicGreeter.GetUserList",
@@ -125,7 +125,7 @@
 
             with subtest("switching to bob prepares a new session without ending alice's"):
                 machine.succeed(
-                    "dbus-send --system --print-reply "
+                    "runuser -u alice -- dbus-send --system --print-reply "
                     "--dest=com.system76.CosmicGreeter "
                     "/com/system76/CosmicGreeter "
                     "com.system76.CosmicGreeter.SwitchUser string:bob",

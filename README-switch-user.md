@@ -91,11 +91,19 @@ Add the flake as an input to your NixOS configuration:
 }
 ```
 
-Then rebuild:
+Because the flake input is a `path:` input, refresh it after pulling changes to
+the fork, then rebuild:
 
 ```sh
+nix flake update cosmic-greeter-switch
 sudo nixos-rebuild switch --flake .#office
 ```
+
+The fork ships a D-Bus policy that permits the logged-in user's locker to call
+`GetUserList` and `SwitchUser` on `com.system76.CosmicGreeter`. If you see
+`org.freedesktop.DBus.Error.AccessDenied: Sender is not authorized to send
+message`, the old upstream policy is still installed; update the flake input
+and rebuild.
 
 The module:
 
