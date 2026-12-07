@@ -231,7 +231,9 @@ pub async fn logged_in_uids(seat: &str) -> Result<BTreeSet<u32>> {
         let Ok(session) = session_proxy(&connection, path).await else {
             continue;
         };
-        if matches!(session.class().await.as_deref(), Ok("user")) {
+        if matches!(session.class().await.as_deref(), Ok("user"))
+            && session.state().await.unwrap_or_default() != "closing"
+        {
             uids.insert(uid);
         }
     }
@@ -256,6 +258,9 @@ async fn find_user_session(
             continue;
         };
         if !matches!(session.class().await.as_deref(), Ok("user")) {
+            continue;
+        }
+        if session.state().await.unwrap_or_default() == "closing" {
             continue;
         }
         if session.active().await.unwrap_or(false) {
@@ -708,6 +713,24 @@ async fn start_greeter(
     );
     info!("started switch greeter for {username} on VT {vt} ({unit})");
     Ok(())
+}
+
+/// Activate an existing session for `username` if there is one. Returns
+/// `false` when the caller should proceed with a normal login/new session.
+pub async fn resume_user_session(username: &str) -> Result<bool> {
+    validate_username(username)?;
+    let seat = std::env::var("COSMIC_GREETER_SEAT").unwrap_or_else(|_| DEFAULT_SEAT.to_string());
+    let connection = Connection::system()
+        .await
+        .wrap_err("logind is required for user switching")?;
+
+    let Some(session_id) = find_user_session(&connection, &seat, username).await? else {
+        return Ok(false);
+    };
+
+    info!("resuming existing session {session_id} for {username}");
+    activate_session(&connection, &seat, &session_id).await?;
+    Ok(true)
 }
 
 /// Switch to `username`, creating a new login session if they do not have one.

@@ -65,6 +65,24 @@ static USERNAME_ID: LazyLock<iced::id::Id> = LazyLock::new(|| iced::id::Id::new(
 )]
 trait Greeter {
     async fn get_user_data(&self) -> Result<String, zbus::Error>;
+    async fn resume_session(&self, username: &str) -> zbus::Result<bool>;
+}
+
+async fn resume_session_dbus(username: String) -> bool {
+    let result = async {
+        let connection = Connection::system().await?;
+        let proxy = GreeterProxy::new(&connection).await?;
+        proxy.resume_session(&username).await
+    }
+    .await;
+
+    match result {
+        Ok(resumed) => resumed,
+        Err(err) => {
+            tracing::warn!("failed to check for an existing session for {username}: {err}");
+            false
+        }
+    }
 }
 
 async fn user_data_dbus() -> Result<Vec<UserData>, Box<dyn Error>> {
@@ -412,6 +430,7 @@ pub enum Message {
     Reconnect,
     Reload(cosmic::Theme),
     RepositionMenu(window::Id, Size),
+    ResumeChecked(String, bool),
     Restart,
     Session(String),
     Shutdown,
@@ -447,6 +466,7 @@ pub struct App {
     dropdown_opt: Option<Dropdown>,
     heartbeat_handle: Option<cosmic::iced::task::Handle>,
     entering_name: bool,
+    resuming_existing: bool,
     theme_builder: cosmic_theme::ThemeBuilder,
     surface_id_pairs: Vec<(window::Id, window::Id)>,
 
@@ -878,6 +898,24 @@ impl App {
                             .on_submit(Message::Username),
                         )
                     }
+                    if self.resuming_existing {
+                        column = column.push(
+                            widget::container(
+                                widget::row::with_capacity(2)
+                                    .spacing(8.0)
+                                    .align_y(Alignment::Center)
+                                    .push(
+                                        widget::indeterminate_circular().size(16.0).bar_height(2.0),
+                                    )
+                                    .push(widget::text(fl!(
+                                        "switching-user",
+                                        user = self.selected_username.username.as_str()
+                                    ))),
+                            )
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                        );
+                    }
                     if let Some((prompt, secret, value_opt)) = &self.common.prompt_opt {
                         match value_opt {
                             Some(value) => {
@@ -1228,6 +1266,7 @@ impl cosmic::Application for App {
             dropdown_opt: None,
             heartbeat_handle: None,
             entering_name: false,
+            resuming_existing: false,
             accessibility,
             theme_builder: Default::default(),
             randr_list: None,
@@ -1410,12 +1449,35 @@ impl cosmic::Application for App {
                 }
             }
             Message::Socket(socket_state) => {
+                let open = matches!(socket_state, SocketState::Open);
                 self.socket_state = socket_state;
-                if let SocketState::Open = &self.socket_state {
-                    // When socket is opened, send create session
-                    self.send_request(Request::CreateSession {
-                        username: self.selected_username.username.clone(),
+                self.resuming_existing = false;
+                if open {
+                    // Before asking greetd to create a session, check whether
+                    // this user already has a session. Two sessions for the
+                    // same user share the user D-Bus name and break logout.
+                    let username = self.selected_username.username.clone();
+                    return cosmic::Task::future(async move {
+                        let resumed = resume_session_dbus(username.clone()).await;
+                        cosmic::action::app(Message::ResumeChecked(username, resumed))
                     });
+                }
+            }
+            Message::ResumeChecked(username, resumed) => {
+                if username != self.selected_username.username
+                    || !matches!(self.socket_state, SocketState::Open)
+                {
+                    return Task::none();
+                }
+
+                if resumed {
+                    self.resuming_existing = true;
+                    self.common.prompt_opt = None;
+                    self.common.error_opt = None;
+                    self.authenticating = false;
+                } else {
+                    self.resuming_existing = false;
+                    self.send_request(Request::CreateSession { username });
                 }
             }
             Message::Reload(new) => {
@@ -1455,6 +1517,7 @@ impl cosmic::Application for App {
                 if self.entering_name || username != self.selected_username.username {
                     self.entering_name = false;
                     self.authenticating = false;
+                    self.resuming_existing = false;
                     let data_idx = self
                         .flags
                         .user_datas

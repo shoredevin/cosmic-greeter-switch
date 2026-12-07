@@ -151,6 +151,14 @@ impl GreeterProxy {
             .await
             .map_err(|err| GreeterError::Switch(err.to_string()))
     }
+
+    /// Called by the login greeter before it creates a new session. If the
+    /// selected user already has a session, activate it and return true.
+    async fn resume_session(&mut self, username: String) -> Result<bool, GreeterError> {
+        cosmic_greeter_daemon::switch::resume_user_session(&username)
+            .await
+            .map_err(|err| GreeterError::Switch(err.to_string()))
+    }
 }
 
 #[tokio::main]
