@@ -132,14 +132,14 @@
                     timeout=60,
                 )
                 machine.wait_until_succeeds(
-                    f"test -s /run/cosmic-greeter/switch/switch-{bob_uid}.vt",
+                    f"test -s /run/cosmic-greeter-switch/switch-{bob_uid}.vt",
                     timeout=30,
                 )
                 switch_vt = machine.succeed(
-                    f"cat /run/cosmic-greeter/switch/switch-{bob_uid}.vt"
+                    f"cat /run/cosmic-greeter-switch/switch-{bob_uid}.vt"
                 ).strip()
                 config = machine.succeed(
-                    f"cat /run/cosmic-greeter/switch/switch-{bob_uid}.toml"
+                    f"cat /run/cosmic-greeter-switch/switch-{bob_uid}.toml"
                 )
                 assert f"vt = {switch_vt}" in config, config
                 assert "COSMIC_GREETER_PRESELECT_USER=bob" in config, config

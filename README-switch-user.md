@@ -165,21 +165,23 @@ The daemon reads these environment variables (the NixOS module sets them):
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `COSMIC_GREETER_SEAT` | `seat0` | logind seat to query/activate |
-| `COSMIC_GREETER_RUN_DIR` | `/run/cosmic-greeter/switch` | root-owned generated configs and VT map |
+| `COSMIC_GREETER_RUN_DIR` | `/run/cosmic-greeter-switch` | root-owned generated configs and VT map |
 | `COSMIC_GREETER_GREETD_TEMPLATE` | `/etc/cosmic-greeter/switch-greetd.toml` | greetd config template; `@VT@` and `@USERNAME@` are substituted |
 | `COSMIC_GREETER_GREETD` | `greetd` on `PATH` | greetd executable |
 | `COSMIC_GREETER_SYSTEMD_RUN` | `systemd-run` on `PATH` | starts the transient greetd unit |
 | `COSMIC_GREETER_DISABLE_SWITCH` | unset | if set, refuse switch requests |
 
 Generated files are root-owned (`0600`) in the root-owned `0700` directory
-`/run/cosmic-greeter/switch`:
+`/run/cosmic-greeter-switch`:
 
 * `switch-<uid>.toml` – per-launch greetd config;
 * `switch-<uid>.vt` – VT assigned to that user's switch greeter.
 
-The parent `/run/cosmic-greeter` is writable by the greeter user, so generated
-files deliberately live in a root-only subdirectory and are opened with
-`O_NOFOLLOW`.
+The directory is deliberately a root-owned **top-level** directory under
+`/run`, not a subdirectory of the greeter-owned `/run/cosmic-greeter`. The
+greeter user can rename entries in its own directory, so a subdirectory there
+could be replaced with a symlink and redirect root-owned writes. Generated
+files are also opened with `O_NOFOLLOW`.
 
 ## Security notes
 
@@ -255,7 +257,7 @@ journalctl -b -u 'cosmic-greeter-switch-*' --no-pager | tail -120
 loginctl list-sessions
 ```
 
-The generated config and VT are in `/run/cosmic-greeter/switch/`. To undo a
+The generated config and VT are in `/run/cosmic-greeter-switch/`. To undo a
 runtime getty mask for a VT (for example after testing):
 
 ```sh

@@ -147,6 +147,9 @@ impl GreeterProxy {
     /// Activate an existing session for `username`, or start a login greeter
     /// for them on a new VT. The current session is never terminated.
     async fn switch_user(&mut self, username: String) -> Result<(), GreeterError> {
+        // run_as_user changes process-wide credentials. Do not let a switch
+        // run while another D-Bus method is temporarily impersonating a user.
+        let _guard = lock_run_as_user().await;
         cosmic_greeter_daemon::switch::switch_user(&username)
             .await
             .map_err(|err| GreeterError::Switch(err.to_string()))
@@ -155,6 +158,7 @@ impl GreeterProxy {
     /// Called by the login greeter before it creates a new session. If the
     /// selected user already has a session, activate it and return true.
     async fn resume_session(&mut self, username: String) -> Result<bool, GreeterError> {
+        let _guard = lock_run_as_user().await;
         cosmic_greeter_daemon::switch::resume_user_session(&username)
             .await
             .map_err(|err| GreeterError::Switch(err.to_string()))

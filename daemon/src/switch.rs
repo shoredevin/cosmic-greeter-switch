@@ -29,11 +29,11 @@ use zbus::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
 const DEFAULT_SEAT: &str = "seat0";
-// This must be a root-owned directory. The parent /run/cosmic-greeter is
-// writable by the cosmic-greeter user (the greeter's own state lives there), so
-// writing generated root-owned configs directly into it would allow a symlink
-// attack.
-const DEFAULT_RUN_DIR: &str = "/run/cosmic-greeter/switch";
+// This must be a root-owned top-level directory under /run. Do not put it
+// below /run/cosmic-greeter: that directory is owned by the cosmic-greeter
+// user, who could rename the child and replace it with a symlink, redirecting
+// generated configs/runfiles to an attacker-controlled directory.
+const DEFAULT_RUN_DIR: &str = "/run/cosmic-greeter-switch";
 const DEFAULT_TEMPLATE: &str = "/etc/cosmic-greeter/switch-greetd.toml";
 
 /// Serialize VT allocation and greeter startup. Concurrent requests for two
@@ -50,7 +50,7 @@ vt = @VT@
 switch = false
 
 [general]
-runfile = "/run/cosmic-greeter/switch/switch-greetd.run"
+runfile = "/run/cosmic-greeter-switch/switch-greetd.run"
 source_profile = true
 # Matches the PAM service shipped by the Debian/Fedora packaging. The NixOS
 # module installs a template that leaves this at greetd's default instead.

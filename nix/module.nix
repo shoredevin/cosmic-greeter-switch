@@ -24,7 +24,7 @@ let
     switch = false
 
     [general]
-    runfile = "/run/cosmic-greeter/switch/switch-greetd.run"
+    runfile = "/run/cosmic-greeter-switch/switch-greetd.run"
     source_profile = true
 
     [default_session]
@@ -61,7 +61,7 @@ in
       COSMIC_GREETER_GREETD = lib.getExe config.services.greetd.package;
       COSMIC_GREETER_SYSTEMD_RUN = lib.getExe' pkgs.systemd "systemd-run";
       COSMIC_GREETER_GREETD_TEMPLATE = "/etc/cosmic-greeter/switch-greetd.toml";
-      COSMIC_GREETER_RUN_DIR = "/run/cosmic-greeter/switch";
+      COSMIC_GREETER_RUN_DIR = "/run/cosmic-greeter-switch";
       COSMIC_GREETER_SEAT = cfg.seat;
       # Mask/switch activity is logged at info level; keep it visible for
       # diagnosing account switching.
@@ -70,9 +70,9 @@ in
 
     # Root-owned directory for generated greetd configs and the uid -> VT map.
     systemd.tmpfiles.rules = [
-      "d /run/cosmic-greeter/switch 0700 root root -"
+      "d /run/cosmic-greeter-switch 0700 root root -"
     ];
-    # The upstream cosmic-greeter module already creates /run/cosmic-greeter
-    # via tmpfiles; temporary greetd configs and the uid -> VT map live there.
+    # Keep this outside /run/cosmic-greeter: that directory is owned by the
+    # greeter user and cannot safely contain root-generated files.
   };
 }

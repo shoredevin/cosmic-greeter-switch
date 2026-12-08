@@ -17,6 +17,10 @@ pub use cosmic_applets_config::time::TimeAppletConfig;
 /// process, so two concurrent calls would otherwise be able to interleave.
 static RUN_AS_USER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Avatars are small. Refuse anything larger so a user-controlled/corrupt
+/// avatar file cannot exhaust the root daemon's memory or the D-Bus message.
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+
 pub async fn lock_run_as_user() -> tokio::sync::MutexGuard<'static, ()> {
     RUN_AS_USER_LOCK.lock().await
 }
@@ -163,10 +167,33 @@ impl UserData {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&icon_path)
             {
-                Ok(mut icon_file) => {
+                Ok(icon_file) => {
+                    let Ok(metadata) = icon_file.metadata() else {
+                        continue;
+                    };
+                    if !metadata.is_file() || metadata.len() > MAX_ICON_BYTES {
+                        if quiet {
+                            tracing::debug!("refusing non-file/oversized icon {icon_path:?}");
+                        } else {
+                            tracing::warn!("refusing non-file/oversized icon {icon_path:?}");
+                        }
+                        continue;
+                    }
+
                     let mut icon_data = Vec::new();
-                    match icon_file.read_to_end(&mut icon_data) {
+                    match icon_file
+                        .take(MAX_ICON_BYTES + 1)
+                        .read_to_end(&mut icon_data)
+                    {
                         Ok(count) => {
+                            if icon_data.len() as u64 > MAX_ICON_BYTES {
+                                if quiet {
+                                    tracing::debug!("refusing oversized icon {icon_path:?}");
+                                } else {
+                                    tracing::warn!("refusing oversized icon {icon_path:?}");
+                                }
+                                continue;
+                            }
                             icon_data.truncate(count);
                             self.icon_opt = Some(icon_data);
                             return;
