@@ -869,10 +869,21 @@ impl App {
                                     .align_x(Alignment::Center),
                                 );
                             } else {
-                                // Empty transparent box for users without icons
+                                // Placeholder avatar for users without an icon. Use the
+                                // theme foreground instead of the renderer's default
+                                // symbolic color (black) so it matches the surrounding text.
                                 column = column.push(
                                     widget::container(
-                                        widget::space::horizontal().width(Length::Fixed(78.0)),
+                                        widget::icon::from_name("system-users-symbolic")
+                                            .size(78)
+                                            .icon()
+                                            .class(theme::Svg::custom(|theme| {
+                                                iced::widget::svg::Style {
+                                                    color: Some(
+                                                        theme.cosmic().on_bg_color().into(),
+                                                    ),
+                                                }
+                                            })),
                                     )
                                     .padding(0.0)
                                     .width(Length::Fill)

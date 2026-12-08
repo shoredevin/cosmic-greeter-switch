@@ -710,7 +710,16 @@ impl App {
                         .content_fit(iced::ContentFit::Fill),
                 )
             } else {
-                Element::from(widget::icon::from_name("system-users-symbolic").size(78))
+                // Use the theme foreground so the placeholder is legible instead of
+                // inheriting the renderer's default (black) symbolic icon color.
+                Element::from(
+                    widget::icon::from_name("system-users-symbolic")
+                        .size(78)
+                        .icon()
+                        .class(theme::Svg::custom(|theme| iced::widget::svg::Style {
+                            color: Some(theme.cosmic().on_bg_color().into()),
+                        })),
+                )
             };
 
             let avatar = if self.flags.users.len() > 1 {
