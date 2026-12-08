@@ -307,8 +307,42 @@ fn spawn_switch_watchdog(
         // "active" while its greeter session is already gone, so check the
         // session rather than just the unit.
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        if switch_session_healthy(&connection, &seat, vt, &username).await {
-            return;
+
+        // The target user's session is authoritative. A transient logind/TTY
+        // query failure must never make us switch away from a live session.
+        match find_user_session(&connection, &seat, &username).await {
+            Ok(Some(session_id)) => {
+                info!("target session {session_id} is live; leaving VT {vt} alone");
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("could not check target session for {username}: {err}; not switching");
+                return;
+            }
+        }
+
+        match switch_session_healthy(&connection, &seat, vt, &username).await {
+            Some(true) => return,
+            Some(false) => {}
+            None => {
+                warn!("could not verify VT {vt} health; not switching");
+                return;
+            }
+        }
+
+        // If greetd is still running, leave it alone. It may still be starting
+        // the greeter or retrying; the next switch request will health-check it.
+        match unit_is_active(&connection, &unit).await {
+            Ok(true) => {
+                info!("switch greeter {unit} is still active on VT {vt}; not switching");
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!("could not query unit {unit}: {err}; not switching");
+                return;
+            }
         }
 
         warn!("switch greeter {unit} has no healthy session; returning to {previous_session}");
@@ -359,12 +393,20 @@ async fn switch_session_healthy(
     seat: &str,
     vt: u32,
     target_user: &str,
-) -> bool {
-    let Ok(manager) = LogindManagerProxy::new(connection).await else {
-        return false;
+) -> Option<bool> {
+    let manager = match LogindManagerProxy::new(connection).await {
+        Ok(manager) => manager,
+        Err(err) => {
+            warn!("could not query logind sessions: {err}");
+            return None;
+        }
     };
-    let Ok(sessions) = manager.list_sessions().await else {
-        return false;
+    let sessions = match manager.list_sessions().await {
+        Ok(sessions) => sessions,
+        Err(err) => {
+            warn!("could not list logind sessions: {err}");
+            return None;
+        }
     };
     let expected_tty = format!("tty{vt}");
 
@@ -388,11 +430,11 @@ async fn switch_session_healthy(
         }
         let state = session.state().await.unwrap_or_default();
         if state != "closing" {
-            return true;
+            return Some(true);
         }
     }
 
-    false
+    Some(false)
 }
 
 async fn stop_unit_and_wait(connection: &Connection, unit: &str) -> Result<()> {
@@ -596,17 +638,39 @@ async fn start_greeter(
     let unit = unit_name(uid);
     let previous_session = active_session_id(connection, &config.seat).await;
 
-    if unit_is_active(connection, &unit).await.unwrap_or(false) {
-        if let Some(vt) = read_vt(config, uid)
-            && switch_session_healthy(connection, &config.seat, vt, username).await
-        {
-            info!("switching to existing greeter on VT {vt} for {username}");
-            switch_vt(connection, &config.seat, vt).await?;
-            return Ok(());
-        }
+    // A session may have appeared between switch_user's check and this call.
+    if let Some(session_id) = find_user_session(connection, &config.seat, username).await? {
+        info!("activating existing session {session_id} for {username}");
+        activate_session(connection, &config.seat, &session_id).await?;
+        return Ok(());
+    }
 
-        warn!("switch greeter {unit} is active but has no healthy session; restarting it");
-        stop_unit_and_wait(connection, &unit).await?;
+    if unit_is_active(connection, &unit).await.unwrap_or(false) {
+        if let Some(vt) = read_vt(config, uid) {
+            match switch_session_healthy(connection, &config.seat, vt, username).await {
+                Some(true) => {
+                    info!("switching to existing greeter on VT {vt} for {username}");
+                    switch_vt(connection, &config.seat, vt).await?;
+                    return Ok(());
+                }
+                Some(false) => {
+                    warn!(
+                        "switch greeter {unit} is active but has no healthy session; restarting it"
+                    );
+                    stop_unit_and_wait(connection, &unit).await?;
+                }
+                None => {
+                    // Do not tear down a possibly healthy greeter because a
+                    // transient logind query failed.
+                    warn!("could not verify existing greeter on VT {vt}; reusing it");
+                    switch_vt(connection, &config.seat, vt).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            warn!("switch greeter {unit} is active without a VT map; restarting it");
+            stop_unit_and_wait(connection, &unit).await?;
+        }
     }
 
     let vt = match next_vt() {
